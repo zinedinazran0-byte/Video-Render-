@@ -1,0 +1,189 @@
+name: Render Video 1080p60 
+on:
+  workflow_dispatch:
+    inputs:
+      batch_zip:
+        description: "Optional zip filename in repo root (auto-detects newest *.zip if blank)"
+        required: false
+        default: ""
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      batch_id: ${{ steps.cfg.outputs.batch_id }}
+      composition_id: ${{ steps.cfg.outputs.composition_id }}
+      total_frames: ${{ steps.cfg.outputs.total_frames }}
+      audio_file: ${{ steps.cfg.outputs.audio_file }}
+      fast_mode: ${{ steps.cfg.outputs.fast_mode }}
+      zip_name: ${{ steps.cfg.outputs.zip_name }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Unpack newest zip & read batch_config.json
+        id: cfg
+        shell: bash
+        run: |
+          set -euo pipefail
+          ZIP="${{ github.event.inputs.batch_zip }}"
+          if [ -z "$ZIP" ]; then
+            ZIP=$(git log -n 1 --diff-filter=AM --name-only --pretty=format: -- '*.zip' | head -n 1 || true)
+          fi
+          if [ -z "$ZIP" ] || [ ! -f "$ZIP" ]; then
+            ZIP=$(ls -1t *.zip 2>/dev/null | head -n 1 || true)
+          fi
+          if [ -z "$ZIP" ] || [ ! -f "$ZIP" ]; then
+            echo "::error::No .zip file found in repository root."
+            exit 1
+          fi
+          echo "Using zip: $ZIP"
+          unzip -q -o "$ZIP" -x ".github/*"
+          if [ ! -f "batch_config.json" ]; then
+            echo "::error::batch_config.json not found inside $ZIP"
+            exit 1
+          fi
+          python3 - << 'PY' >> "$GITHUB_OUTPUT"
+          import json
+          with open("batch_config.json", "r", encoding="utf-8") as f:
+              c = json.load(f)
+          print(f"batch_id={c['batch_id']}")
+          print(f"composition_id={c['composition_id']}")
+          print(f"total_frames={c['total_frames']}")
+          print(f"audio_file={c['audio_file']}")
+          print(f"fast_mode={str(c.get('fast_mode', True)).lower()}")
+          PY
+          echo "zip_name=$ZIP" >> "$GITHUB_OUTPUT"
+
+  render_chunk:
+    needs: prepare
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        chunk: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Unpack batch zip
+        shell: bash
+        run: |
+          set -euo pipefail
+          unzip -q -o "${{ needs.prepare.outputs.zip_name }}" -x ".github/*"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install system libs, Studio deps & Chromium
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg libnss3 libatk1.0-0 libatk-bridge2.0-0 libcups2 libdrm2 libxkbcommon0 libxcomposite1 libxdamage1 libxfixes3 libxrandr2 libgbm1 libpango-1.0-0 libcairo2
+          pip install -q numpy opencv-python-headless
+          npm install --no-audit --no-fund --legacy-peer-deps
+          npx remotion browser ensure
+
+      - name: Render 720p30 chunk & upscale to 1080p60
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p out_chunks
+          CHUNK=${{ matrix.chunk }}
+          TOTAL=${{ needs.prepare.outputs.total_frames }}
+          COMP="${{ needs.prepare.outputs.composition_id }}"
+          FAST_MODE="${{ needs.prepare.outputs.fast_mode }}"
+
+          F_START=$(( (TOTAL * CHUNK) / 12 ))
+          F_END=$(( (TOTAL * (CHUNK + 1)) / 12 - 1 ))
+          printf -v PAD "%02d" "$CHUNK"
+
+          if [ "$F_START" -gt "$F_END" ]; then
+            echo "Chunk $PAD empty; skipping."
+            exit 0
+          fi
+
+          if [ "$CHUNK" -lt 11 ] && [ $(( F_END + 1 )) -lt "$TOTAL" ]; then
+            RENDER_END=$(( F_END + 1 ))
+            DROP_FLAG="--drop-last-pair"
+          else
+            RENDER_END=$F_END
+            DROP_FLAG=""
+          fi
+
+          CORES=$(nproc)
+          CONC=$(( CORES > 4 ? 4 : CORES ))
+          echo "Chunk $PAD: frames ${F_START}-${RENDER_END} (drop=${DROP_FLAG:-none}, concurrency=${CONC})"
+
+          npx remotion render src/index.ts "$COMP" "out_chunks/raw_${PAD}.mp4" \
+            --frames="${F_START}-${RENDER_END}" \
+            --codec=h264 --pixel-format=yuv420p --x264-preset=ultrafast --crf=18 \
+            --image-format=jpeg --jpeg-quality=84 --gl=swangle --concurrency="${CONC}" --muted \
+            --props="{\"showCaptions\":false,\"audio\":false,\"fastMode\":${FAST_MODE}}"
+
+          python3 -u scripts/upscale_60fps_gpu.py \
+            --input "out_chunks/raw_${PAD}.mp4" \
+            --output "out_chunks/chunk_${PAD}.mp4" \
+            --width 1280 --height 720 ${DROP_FLAG}
+
+          rm -f "out_chunks/raw_${PAD}.mp4"
+
+      - name: Upload chunk artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: chunk-${{ matrix.chunk }}
+          path: out_chunks/chunk_*.mp4
+          compression-level: 0
+
+  stitch_and_mux:
+    needs: [prepare, render_chunk]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install FFmpeg & unpack audio
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
+          unzip -q -o "${{ needs.prepare.outputs.zip_name }}" -x ".github/*"
+
+      - name: Download all rendered chunks
+        uses: actions/download-artifact@v4
+        with:
+          pattern: chunk-*
+          path: out_chunks
+          merge-multiple: true
+
+      - name: Stitch 1080p60 chunks & mux VO-stripped audio
+        shell: bash
+        run: |
+          set -euo pipefail
+          BATCH_ID="${{ needs.prepare.outputs.batch_id }}"
+          AUDIO_FILE="${{ needs.prepare.outputs.audio_file }}"
+          OUT_MP4="${BATCH_ID}_1080p60_no_vo.mp4"
+
+          (cd out_chunks && ls -1 chunk_*.mp4 | sort | sed "s|^|file '|; s|$|'|" > list.txt && cat list.txt)
+
+          ffmpeg -y -hide_banner -loglevel warning \
+            -f concat -safe 0 -i out_chunks/list.txt \
+            -i "$AUDIO_FILE" \
+            -map 0:v:0 -map 1:a:0 \
+            -c:v copy -c:a aac -b:a 320k -ar 48000 -ac 2 \
+            -movflags +faststart -shortest \
+            "$OUT_MP4"
+
+          ffprobe -v error -show_entries stream=codec_type,codec_name,width,height,r_frame_rate,nb_frames,sample_rate,channels -of default=noprint_wrappers=1 "$OUT_MP4"
+          ls -lh "$OUT_MP4"
+
+      - name: Upload final 1080p60 MP4 (mobile-safe uncompressed zip)
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ needs.prepare.outputs.batch_id }}_1080p60_no_vo
+          path: ${{ needs.prepare.outputs.batch_id }}_1080p60_no_vo.mp4
+          compression-level: 0
