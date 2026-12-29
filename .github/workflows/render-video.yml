@@ -135,30 +135,75 @@ jobs:
           path: out_chunks
           merge-multiple: true
 
-      - name: Concatenate 60fps video chunks & mux -14 LUFS audio
+      - name: Stitch 60fps chunks & mux -14 LUFS audio
         shell: bash
+        env:
+          BATCH_ID: ${{ needs.prepare.outputs.batch_id }}
+          AUDIO_FILE: ${{ needs.prepare.outputs.audio_file }}
         run: |
           set -euo pipefail
-          BATCH_ID="${{ needs.prepare.outputs.batch_id }}"
-          AUDIO="${{ needs.prepare.outputs.audio_file }}"
+          python3 - << 'PY'
+          import glob, os, subprocess, sys
 
-          ls -1 out_chunks/chunk_*.mp4 | sort | awk '{print "file '\''" $0 "'\''"}' > concat_list.txt
-          cat concat_list.txt
+          batch_id = os.environ["BATCH_ID"]
+          audio = os.environ["AUDIO_FILE"]
+          out_mp4 = f"{batch_id}_1080p60.mp4"
 
-          ffmpeg -y -v error -f concat -safe 0 -i concat_list.txt \
-            -i "${AUDIO}" \
-            -map 0:v:0 -map 1:a:0 \
-            -c:v copy -c:a aac -b:a 320k -ar 48000 \
-            -shortest -movflags +faststart \
-            "${BATCH_ID}_1080p60.mp4"
+          chunks = sorted(glob.glob("out_chunks/**/chunk_*.mp4", recursive=True))
+          print(f"Found {len(chunks)} chunks:", chunks)
+          if not chunks:
+              sys.exit("ERROR: No chunk_*.mp4 files found in out_chunks/")
 
-          ffprobe -v error -select_streams v:0 \
-            -show_entries stream=width,height,r_frame_rate,nb_frames,duration \
-            -of default=noprint_wrappers=1 "${BATCH_ID}_1080p60.mp4"
+          if not os.path.exists(audio):
+              found = glob.glob(f"**/{os.path.basename(audio)}", recursive=True)
+              if found:
+                  audio = found[0]
+              else:
+                  sys.exit(f"ERROR: Audio file not found: {audio}")
 
-      - name: Upload final 1080p60 MP4
+          with open("concat_list.txt", "w", encoding="utf-8") as f:
+              for c in chunks:
+                  abs_c = os.path.abspath(c).replace("'", "'\\''")
+                  f.write(f"file '{abs_c}'\n")
+
+          cmd_copy = [
+              "ffmpeg", "-y", "-v", "warning",
+              "-f", "concat", "-safe", "0", "-i", "concat_list.txt",
+              "-i", audio,
+              "-map", "0:v:0", "-map", "1:a:0",
+              "-c:v", "copy", "-c:a", "aac", "-b:a", "320k", "-ar", "48000",
+              "-shortest", "-movflags", "+faststart",
+              out_mp4,
+          ]
+          res = subprocess.run(cmd_copy)
+          if res.returncode != 0:
+              print("Stream copy failed; falling back to clean H.264 re-encode...")
+              cmd_re = [
+                  "ffmpeg", "-y", "-v", "warning",
+                  "-f", "concat", "-safe", "0", "-i", "concat_list.txt",
+                  "-i", audio,
+                  "-map", "0:v:0", "-map", "1:a:0",
+                  "-c:v", "libx264", "-preset", "veryfast", "-crf", "18",
+                  "-pix_fmt", "yuv420p", "-r", "60",
+                  "-c:a", "aac", "-b:a", "320k", "-ar", "48000",
+                  "-shortest", "-movflags", "+faststart",
+                  out_mp4,
+              ]
+              subprocess.run(cmd_re, check=True)
+
+          assert os.path.exists(out_mp4) and os.path.getsize(out_mp4) > 100000, "Output MP4 missing or too small"
+          subprocess.run([
+              "ffprobe", "-v", "error", "-select_streams", "v:0",
+              "-show_entries", "stream=width,height,r_frame_rate,nb_frames,duration",
+              "-of", "default=noprint_wrappers=1", out_mp4
+          ], check=True)
+          print(f"SUCCESS: {out_mp4} ({os.path.getsize(out_mp4) / (1024*1024):.2f} MB)")
+          PY
+
+      - name: Upload final 1080p60 MP4 artifact (.zip download)
         uses: actions/upload-artifact@v4
         with:
           name: ${{ needs.prepare.outputs.batch_id }}_1080p60
           path: ${{ needs.prepare.outputs.batch_id }}_1080p60.mp4
+          if-no-files-found: error
           compression-level: 0
