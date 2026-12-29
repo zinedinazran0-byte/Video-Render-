@@ -59,7 +59,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        chunk: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
+        chunk: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
     steps:
       - uses: actions/checkout@v4
 
@@ -69,25 +69,24 @@ jobs:
           set -euo pipefail
           unzip -q -o "${{ needs.prepare.outputs.zip_name }}" -x ".github/*"
 
-      - name: Install Blender, Xvfb, FFmpeg & system Python imaging libs
+      - name: Install Blender, FFmpeg & Python imaging libs
         shell: bash
         run: |
           set -euo pipefail
           sudo apt-get update -qq
           sudo apt-get install -y -qq --no-install-recommends \
-            blender xvfb libgl1 libgl1-mesa-dri libegl1 libxi6 libxrender1 \
-            libxkbcommon0 ffmpeg python3-pil python3-numpy fonts-dejavu-core
+            blender ffmpeg python3-pil python3-numpy fonts-dejavu-core
 
-      - name: Render native 1080p60 Blender chunk
+      - name: Render 60fps Blender Cycles CPU frames & composite 1080p60 chunk
         shell: bash
         run: |
           set -euo pipefail
-          mkdir -p out_chunks
+          mkdir -p out_chunks tmp_frames
           CHUNK=${{ matrix.chunk }}
           TOTAL=${{ needs.prepare.outputs.total_frames }}
 
-          F_START=$(( (TOTAL * CHUNK) / 20 ))
-          F_END=$(( (TOTAL * (CHUNK + 1)) / 20 - 1 ))
+          F_START=$(( (TOTAL * CHUNK) / 12 ))
+          F_END=$(( (TOTAL * (CHUNK + 1)) / 12 - 1 ))
           printf -v PAD "%02d" "$CHUNK"
 
           if [ "$F_START" -gt "$F_END" ]; then
@@ -95,18 +94,27 @@ jobs:
             exit 0
           fi
 
-          echo "Chunk $PAD: native 60fps frames ${F_START}-${F_END}"
-          LIBGL_ALWAYS_SOFTWARE=1 xvfb-run -a -s "-screen 0 1920x1080x24" \
-            blender --background --python render_chunk.py -- \
+          echo "Chunk $PAD: frames ${F_START}-${F_END}"
+          blender --background --python render_chunk.py -- \
             --start-frame "${F_START}" \
             --end-frame "${F_END}" \
+            --frames-dir tmp_frames \
+            --width 1280 --height 720 --samples 4
+
+          python3 composite_chunk.py \
+            --start-frame "${F_START}" \
+            --end-frame "${F_END}" \
+            --frames-dir tmp_frames \
             --output "out_chunks/chunk_${PAD}.mp4"
+
+          rm -rf tmp_frames
 
       - name: Upload chunk artifact
         uses: actions/upload-artifact@v4
         with:
           name: chunk-${{ matrix.chunk }}
           path: out_chunks/chunk_*.mp4
+          if-no-files-found: error
           compression-level: 0
 
   stitch:
@@ -128,7 +136,7 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq ffmpeg
 
-      - name: Download all 20 chunks
+      - name: Download all 12 chunks
         uses: actions/download-artifact@v4
         with:
           pattern: chunk-*
@@ -170,7 +178,7 @@ jobs:
               "ffmpeg", "-y", "-v", "warning",
               "-f", "concat", "-safe", "0", "-i", "concat_list.txt",
               "-i", audio,
-              "-map", "0:v:0", "-map", "1:a:0",
+              "-map", "0:v:0", "-map 1:a:0",
               "-c:v", "copy", "-c:a", "aac", "-b:a", "320k", "-ar", "48000",
               "-shortest", "-movflags", "+faststart",
               out_mp4,
@@ -182,7 +190,7 @@ jobs:
                   "ffmpeg", "-y", "-v", "warning",
                   "-f", "concat", "-safe", "0", "-i", "concat_list.txt",
                   "-i", audio,
-                  "-map", "0:v:0", "-map", "1:a:0",
+                  "-map", "0:v:0", "-map 1:a:0",
                   "-c:v", "libx264", "-preset", "veryfast", "-crf", "18",
                   "-pix_fmt", "yuv420p", "-r", "60",
                   "-c:a", "aac", "-b:a", "320k", "-ar", "48000",
